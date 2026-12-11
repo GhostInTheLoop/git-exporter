@@ -74,7 +74,7 @@ ASKPASS
 
     if [ "$pull_before_push" == 'true' ]; then
         bashio::log.info 'Pull latest'
-        git fetch origin
+        git fetch --prune origin
         if git rev-parse --verify --quiet "origin/$branch" > /dev/null; then
             git checkout -B "$branch" "origin/$branch"
             git reset --hard "origin/$branch"
