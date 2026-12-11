@@ -131,7 +131,11 @@ function check_secrets {
 
     bashio::log.info 'Checking all exported files for secrets'
     # Scan every file that would be committed, not only a few file types.
-    if ! git ls-files -z --cached --others --exclude-standard | xargs -0 -r git secrets --scan; then
+    # Skip tracked files that this export removed (for example a deleted dashboard):
+    # grep fails on a missing file and git-secrets reports that as a secret found.
+    if ! git ls-files -z --cached --others --exclude-standard \
+        | while IFS= read -r -d '' file; do if [ -e "$file" ]; then printf '%s\0' "$file"; fi; done \
+        | xargs -0 -r git secrets --scan; then
         bashio::log.error 'Found secrets in files! Fix them to be able to commit. See https://www.home-assistant.io/docs/configuration/secrets/'
         exit 1
     fi
