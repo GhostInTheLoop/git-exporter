@@ -1,15 +1,17 @@
 # Home Assistant Git Deployer
 
-Deploys four things from one git branch into Home Assistant, and nothing else:
+Deploys these things from one git branch into Home Assistant, and nothing else:
 
 - `automations.yaml`, `scripts.yaml`, `scenes.yaml`
 - `dashboards/*.yaml` (dashboards running in YAML mode)
 - `themes/*.yaml` (Home Assistant themes; only files directly in that folder, other themes are never touched)
 - `configuration.yaml`, **only if you switch on `deploy_configuration`** (off by default, see below)
+- `custom_components/<name>/`, **only for the folder names you list in `custom_components`** (empty by default, see below)
 
 It never clones into `/config`. It keeps its own working copy in the add-on's data folder and copies
-only those files across. `secrets.yaml`, `configuration.yaml`, `.storage`, `custom_components` and
-everything else in `/config` are never read, written or deleted, even if they exist on the branch.
+only those files across. `secrets.yaml`, `configuration.yaml` (unless switched on), `.storage`, any custom
+component you have not listed, and everything else in `/config` are never read, written or deleted, even if
+they exist on the branch.
 Symlinks and any other file names on the branch are ignored.
 
 ## What it does on every check
@@ -36,6 +38,7 @@ Symlinks and any other file names on the branch are ignored.
 | `reload` | `true` | Reload automations, scripts and scenes after a successful deploy |
 | `keep_backups` | `20` | How many backup folders to keep |
 | `deploy_configuration` | `false` | Also deploy `configuration.yaml`. See "Deploying configuration.yaml" |
+| `custom_components` | empty | Integration folder names to deploy from `custom_components/` on the branch. See "Deploying custom components" |
 
 ## First use
 
@@ -65,6 +68,28 @@ back up, copy, configuration check, rollback on failure) plus these extra rules:
 
 To undo a bad `configuration.yaml`: revert the change in the repository (it deploys again), or restore
 the previous copy from the add-on's backups.
+
+## Deploying custom components
+
+Use this for a private integration that HACS cannot install. Add the folder name (the integration domain,
+for example `mbapi2020`) to the `custom_components` option. For each listed name:
+
+- Only `custom_components/<name>/` on the branch is deployed, into `/config/custom_components/<name>/`.
+  Other folders in `/config/custom_components` (HACS ones included) are never touched.
+- Only regular files with the extensions `.py .json .yaml .yml .png .md .txt` are copied. Symlinks, hidden
+  files and `__pycache__` are ignored.
+- Files you delete from the branch are deleted from that one folder in `/config` (a backup is kept).
+- Before anything is copied, `manifest.json` must be valid JSON with `"domain"` equal to the folder name,
+  `__init__.py` must exist, and every `.py` file must compile. Any failure blocks the whole deploy.
+- If the name is not on the branch at all, nothing is copied and nothing is removed.
+- Home Assistant loads custom component code only at start-up, and the configuration check cannot run it.
+  A deploy that changes these files therefore **never restarts Home Assistant**. It posts a persistent
+  notification "Git Deployer: restart needed". Restart when you are ready.
+- Only list code you trust: a custom component runs inside Home Assistant with full access. Names may use
+  lowercase letters, digits and `_` only.
+
+To undo a bad deploy: revert the change in the repository (it deploys again), or restore the files from the
+add-on's backups, then restart.
 
 ## Notes and limits
 

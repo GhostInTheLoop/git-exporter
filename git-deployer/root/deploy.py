@@ -7,6 +7,7 @@ of files into /config:
     automations.yaml, scripts.yaml, scenes.yaml, dashboards/*.yaml
     themes/*.yaml        (Home Assistant themes; reloaded without a restart)
     configuration.yaml   (only when deploy_configuration is switched on; never restarts Home Assistant)
+    custom_components/<name>/   (only the folder names listed in the custom_components option; never restarts Home Assistant)
 
 Nothing else in /config is ever read, written or deleted. Every overwritten file is backed up first,
 Home Assistant's configuration check runs afterwards, and a failed check restores the old files.
@@ -15,6 +16,7 @@ Settings come from environment variables (set by run.sh from the add-on options)
     DEPLOY_REPO_URL, DEPLOY_USERNAME, DEPLOY_PASSWORD, DEPLOY_BRANCH
     DEPLOY_DRY_RUN (true/false), DEPLOY_POLL_INTERVAL (seconds, 0 = run once)
     DEPLOY_RELOAD (true/false), DEPLOY_KEEP_BACKUPS, DEPLOY_CONFIGURATION (true/false)
+    DEPLOY_CUSTOM_COMPONENTS (space or comma separated integration folder names, empty = none)
     CONFIG_DIR (default /config), DATA_DIR (default /data)
     SUPERVISOR_URL (default http://supervisor/core/api), SUPERVISOR_TOKEN
 """
@@ -38,6 +40,9 @@ CONFIG_FILE = "configuration.yaml"
 DASHBOARD_DIR = "dashboards"
 DASHBOARD_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.ya?ml$")
 THEME_DIR = "themes"
+COMPONENT_DIR = "custom_components"
+COMPONENT_NAME = re.compile(r"^[a-z0-9_]+$")
+COMPONENT_EXTENSIONS = (".py", ".json", ".yaml", ".yml", ".png", ".md", ".txt")
 RELOAD_SERVICES = ("automation/reload", "script/reload", "scene/reload")
 
 
@@ -57,6 +62,7 @@ class Settings:
         self.reload = env_bool("DEPLOY_RELOAD", True)
         self.keep = int(e.get("DEPLOY_KEEP_BACKUPS", "20") or 20)
         self.deploy_configuration = env_bool("DEPLOY_CONFIGURATION", False)
+        self.components = [c for c in re.split(r"[,\s]+", e.get("DEPLOY_CUSTOM_COMPONENTS", "")) if c]
         self.config_dir = e.get("CONFIG_DIR", "/config")
         self.data_dir = e.get("DATA_DIR", "/data")
         self.api = e.get("SUPERVISOR_URL", "http://supervisor/core/api").rstrip("/")
@@ -111,7 +117,28 @@ class Loader(yaml.SafeLoader):
 Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
 
 
-def candidates(repo, include_configuration=False):
+def component_files(base, name):
+    """Regular files of one custom component folder under `base`, as relative POSIX paths.
+
+    Only allow-listed extensions are returned. Symlinks, hidden files and __pycache__ are ignored.
+    """
+    root = os.path.join(base, COMPONENT_DIR, name)
+    found = []
+    if not os.path.isdir(root) or os.path.islink(root):
+        return found
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not d.startswith(".")
+                         and not os.path.islink(os.path.join(folder, d)))
+        for file_name in sorted(names):
+            path = os.path.join(folder, file_name)
+            if (file_name.startswith(".") or os.path.islink(path) or not os.path.isfile(path)
+                    or not file_name.lower().endswith(COMPONENT_EXTENSIONS)):
+                continue
+            found.append(os.path.relpath(path, base).replace(os.sep, "/"))
+    return found
+
+
+def candidates(repo, include_configuration=False, components=()):
     """The allow-listed files that exist in the repo, as relative POSIX paths."""
     found = []
     names = FIXED_FILES + ((CONFIG_FILE,) if include_configuration else ())
@@ -126,13 +153,48 @@ def candidates(repo, include_configuration=False):
                 path = os.path.join(d, name)
                 if DASHBOARD_NAME.match(name) and os.path.isfile(path) and not os.path.islink(path):
                     found.append(f"{folder}/{name}")
+    for name in components:
+        if COMPONENT_NAME.match(name):
+            found.extend(component_files(repo, name))
     return found
+
+
+def validate_components(repo, components):
+    """Blocking problems for the custom components that would be deployed."""
+    problems = []
+    for name in components:
+        if not COMPONENT_NAME.match(name):
+            problems.append(f"custom component name '{name}' is not allowed (lowercase letters, digits and _ only)")
+            continue
+        files = component_files(repo, name)
+        if not files:
+            continue  # not on the branch: nothing is deployed and nothing is removed
+        manifest = f"{COMPONENT_DIR}/{name}/manifest.json"
+        try:
+            with open(os.path.join(repo, manifest), encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict) or data.get("domain") != name:
+                problems.append(f"{manifest} must have \"domain\": \"{name}\"")
+        except (OSError, ValueError) as exc:
+            problems.append(f"{manifest} is missing or not valid JSON: {exc}")
+        if f"{COMPONENT_DIR}/{name}/__init__.py" not in files:
+            problems.append(f"{COMPONENT_DIR}/{name}/__init__.py is missing")
+        for rel in files:
+            if rel.endswith(".py"):
+                try:
+                    with open(os.path.join(repo, rel), encoding="utf-8") as handle:
+                        compile(handle.read(), rel, "exec")
+                except (SyntaxError, ValueError, UnicodeDecodeError) as exc:
+                    problems.append(f"{rel} does not compile: {exc}")
+    return problems
 
 
 def validate(repo, files, config_dir=None):
     """Return a list of blocking problems for the files that would be deployed."""
     problems = []
     for rel in files:
+        if rel.startswith(COMPONENT_DIR + "/"):
+            continue  # checked by validate_components
         try:
             with open(os.path.join(repo, rel), encoding="utf-8") as handle:
                 data = yaml.load(handle, Loader=Loader)  # noqa: S506 - SafeLoader subclass
@@ -173,7 +235,7 @@ def validate(repo, files, config_dir=None):
     return problems
 
 
-def plan(repo, files, config_dir):
+def plan(repo, files, config_dir, components=()):
     changes = []
     for rel in files:
         with open(os.path.join(repo, rel), "rb") as handle:
@@ -185,6 +247,14 @@ def plan(repo, files, config_dir):
             with open(target, "rb") as handle:
                 if handle.read() != new:
                     changes.append((rel, "changed"))
+    # Files of a listed component that are no longer on the branch are removed from /config.
+    # Only inside that one component's folder, and only files with an allow-listed extension.
+    wanted = set(files)
+    for name in components:
+        if COMPONENT_NAME.match(name) and component_files(repo, name):
+            for rel in component_files(config_dir, name):
+                if rel not in wanted:
+                    changes.append((rel, "removed"))
     return changes
 
 
@@ -222,8 +292,13 @@ def apply_changes(settings, repo, changes):
         previous.append((rel, old))
     done = []
     try:
-        for rel, old in previous:
-            write_atomic(os.path.join(settings.config_dir, rel), read_bytes(os.path.join(repo, rel)))
+        for (rel, kind), (_rel, old) in zip(changes, previous):
+            if kind == "removed":
+                target = os.path.join(settings.config_dir, rel)
+                if os.path.isfile(target):
+                    os.unlink(target)
+            else:
+                write_atomic(os.path.join(settings.config_dir, rel), read_bytes(os.path.join(repo, rel)))
             done.append((rel, old))
     except BaseException:
         rollback(settings, done)
@@ -315,12 +390,12 @@ def run_once(settings):
     os.makedirs(settings.data_dir, exist_ok=True)
     repo, sha = sync_repo(settings)
     state = load_state(settings)
-    files = candidates(repo, settings.deploy_configuration)
+    files = candidates(repo, settings.deploy_configuration, settings.components)
     if not files:
         log("WARNING", f"branch '{settings.branch}' has none of the deployable files; nothing to do")
         return "empty"
 
-    problems = validate(repo, files, settings.config_dir)
+    problems = validate(repo, files, settings.config_dir) + validate_components(repo, settings.components)
     if problems:
         for problem in problems:
             log("ERROR", problem)
@@ -328,7 +403,7 @@ def run_once(settings):
         notify(settings, "Git Deployer: not deployed", f"Commit {sha[:7]} failed validation:\n- " + "\n- ".join(problems))
         return "invalid"
 
-    changes = plan(repo, files, settings.config_dir)
+    changes = plan(repo, files, settings.config_dir, settings.components)
     if not changes:
         log("INFO", f"commit {sha[:7]}: /config already matches, nothing to copy")
         if not settings.dry_run:
@@ -365,6 +440,13 @@ def run_once(settings):
         notify(settings, "Git Deployer: restart needed",
                f"configuration.yaml was updated from commit {sha[:7]} and passed the configuration check. "
                "Restart Home Assistant to apply it. The previous file is in the add-on's backups.",
+               notification_id="git_deployer_restart")
+    if any(rel.startswith(COMPONENT_DIR + "/") for rel, _kind in changes):
+        # Home Assistant only loads custom component code at start-up, and the configuration check cannot run it.
+        log("WARNING", "custom component files changed. Restart Home Assistant when you are ready to load them.")
+        notify(settings, "Git Deployer: restart needed",
+               f"Custom component files were updated from commit {sha[:7]}. Restart Home Assistant to load them. "
+               "The previous files are in the add-on's backups.",
                notification_id="git_deployer_restart")
     return "deployed"
 

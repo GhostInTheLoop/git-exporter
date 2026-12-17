@@ -314,6 +314,86 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(self.run_once(), "rolled-back")
         self.assertFalse(os.path.exists(os.path.join(self.config, "themes", "glass.yaml")))
 
+    # custom components
+    MANIFEST = '{"domain": "demo", "name": "Demo", "version": "1.0.0"}\n'
+    INIT = '"""Demo."""\n\nDOMAIN = "demo"\n'
+
+    def component(self, **extra):
+        files = {"custom_components/demo/manifest.json": self.MANIFEST, "custom_components/demo/__init__.py": self.INIT}
+        files.update(extra)
+        return files
+
+    def test_components_are_not_deployed_unless_listed(self):
+        self.publish(self.component())
+        self.assertEqual(self.run_once(), "deployed")
+        self.assertFalse(os.path.exists(os.path.join(self.config, "custom_components")))
+
+    def test_listed_component_is_deployed_and_restart_is_requested(self):
+        os.environ["DEPLOY_CUSTOM_COMPONENTS"] = "demo"
+        self.publish(self.component(**{"custom_components/demo/sub/const.py": "X = 1\n", "custom_components/demo/notes.sh": "no\n"}))
+        self.assertEqual(self.run_once(), "deployed")
+        self.assertEqual(self.read(self.config, "custom_components/demo/__init__.py"), self.INIT)
+        self.assertEqual(self.read(self.config, "custom_components/demo/sub/const.py"), "X = 1\n")
+        self.assertFalse(os.path.exists(os.path.join(self.config, "custom_components/demo/notes.sh")))
+        self.assertTrue(any(p.endswith("persistent_notification/create") and b.get("notification_id") == "git_deployer_restart"
+                            for p, b in FakeApi.bodies))
+        self.assertNotIn("/services/homeassistant/restart", FakeApi.calls)
+
+    def test_only_the_listed_component_is_touched(self):
+        os.environ["DEPLOY_CUSTOM_COMPONENTS"] = "demo"
+        self.write(self.config, "custom_components/other/__init__.py", "KEEP = 1\n")
+        other = {"custom_components/other/__init__.py": "CHANGED = 1\n", "custom_components/other/manifest.json": '{"domain": "other"}\n'}
+        self.publish({**self.component(), **other})
+        self.run_once()
+        self.assertEqual(self.read(self.config, "custom_components/other/__init__.py"), "KEEP = 1\n")
+
+    def test_files_removed_from_the_branch_are_removed_from_that_component_only(self):
+        os.environ["DEPLOY_CUSTOM_COMPONENTS"] = "demo"
+        self.publish(self.component(**{"custom_components/demo/old.py": "OLD = 1\n"}))
+        self.run_once()
+        self.write(self.config, "custom_components/other/keep.py", "KEEP = 1\n")
+        self.publish({}, remove=["custom_components/demo/old.py"])
+        self.assertEqual(self.run_once(), "deployed")
+        self.assertFalse(os.path.exists(os.path.join(self.config, "custom_components/demo/old.py")))
+        self.assertTrue(os.path.isfile(os.path.join(self.config, "custom_components/other/keep.py")))
+        backups = os.path.join(self.data, "backups")
+        newest = sorted(os.listdir(backups))[-1]
+        self.assertEqual(self.read(os.path.join(backups, newest), "custom_components/demo/old.py"), "OLD = 1\n")
+
+    def test_component_missing_from_the_branch_is_left_alone(self):
+        os.environ["DEPLOY_CUSTOM_COMPONENTS"] = "demo"
+        self.write(self.config, "custom_components/demo/__init__.py", "LIVE = 1\n")
+        self.assertEqual(self.run_once(), "deployed")
+        self.assertEqual(self.read(self.config, "custom_components/demo/__init__.py"), "LIVE = 1\n")
+
+    def test_python_syntax_error_blocks_the_whole_deploy(self):
+        os.environ["DEPLOY_CUSTOM_COMPONENTS"] = "demo"
+        self.publish(self.component(**{"custom_components/demo/bad.py": "def broken(:\n"}))
+        self.assertEqual(self.run_once(), "invalid")
+        self.assertEqual(self.read(self.config, "automations.yaml"), OLD_AUTOMATIONS)
+        self.assertFalse(os.path.exists(os.path.join(self.config, "custom_components")))
+
+    def test_manifest_domain_must_match_the_folder(self):
+        os.environ["DEPLOY_CUSTOM_COMPONENTS"] = "demo"
+        self.publish(self.component(**{"custom_components/demo/manifest.json": '{"domain": "something_else"}\n'}))
+        self.assertEqual(self.run_once(), "invalid")
+
+    def test_bad_component_names_are_refused(self):
+        os.environ["DEPLOY_CUSTOM_COMPONENTS"] = "../etc"
+        self.assertEqual(self.run_once(), "invalid")
+        self.assertEqual(self.read(self.config, "automations.yaml"), OLD_AUTOMATIONS)
+
+    def test_failed_check_restores_component_files_and_removes_new_ones(self):
+        os.environ["DEPLOY_CUSTOM_COMPONENTS"] = "demo"
+        self.write(self.config, "custom_components/demo/old.py", "OLD = 1\n")
+        self.write(self.config, "custom_components/demo/__init__.py", "PREVIOUS = 1\n")
+        self.publish(self.component())
+        FakeApi.check_result = {"result": "invalid", "errors": "bad"}
+        self.assertEqual(self.run_once(), "rolled-back")
+        self.assertEqual(self.read(self.config, "custom_components/demo/__init__.py"), "PREVIOUS = 1\n")
+        self.assertEqual(self.read(self.config, "custom_components/demo/old.py"), "OLD = 1\n")
+        self.assertFalse(os.path.exists(os.path.join(self.config, "custom_components/demo/manifest.json")))
+
 
 if __name__ == "__main__":
     unittest.main()
