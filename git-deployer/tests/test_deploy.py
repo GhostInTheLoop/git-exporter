@@ -394,6 +394,34 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(self.read(self.config, "custom_components/demo/old.py"), "OLD = 1\n")
         self.assertFalse(os.path.exists(os.path.join(self.config, "custom_components/demo/manifest.json")))
 
+    # robustness
+    def test_git_housekeeping_runs_in_the_foreground(self):
+        seen = {}
+        real = deploy.subprocess.run
+
+        def spy(cmd, *a, **k):
+            seen["cmd"] = cmd
+            return real(cmd, *a, **k)
+
+        deploy.subprocess.run = spy
+        try:
+            self.run_once()
+        finally:
+            deploy.subprocess.run = real
+        self.assertIn("gc.autoDetach=false", seen["cmd"])
+        self.assertIn("maintenance.autoDetach=false", seen["cmd"])
+
+    def test_failure_tracker_notifies_once_and_clears(self):
+        t = deploy.FailureTracker(limit=3)
+        self.assertEqual([t.failed(), t.failed(), t.failed(), t.failed()], [False, False, True, False])
+        self.assertTrue(t.succeeded())
+        self.assertFalse(t.succeeded())
+        self.assertEqual([t.failed(), t.failed(), t.failed()], [False, False, True])
+
+    def test_dismiss_posts_to_the_api(self):
+        deploy.dismiss(deploy.Settings(), deploy.STUCK_ID)
+        self.assertIn(("/services/persistent_notification/dismiss", {"notification_id": deploy.STUCK_ID}), FakeApi.bodies)
+
 
 if __name__ == "__main__":
     unittest.main()

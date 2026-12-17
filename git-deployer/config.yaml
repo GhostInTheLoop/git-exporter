@@ -1,5 +1,5 @@
 name: Home Assistant Git Deployer (private)
-version: 1.3.0
+version: 1.3.1
 slug: git-deployer
 description: Safely deploy automations, scripts, scenes, dashboards, themes and named custom components from a git branch into Home Assistant
 url: https://github.com/GhostInTheLoop/git-exporter-Private
