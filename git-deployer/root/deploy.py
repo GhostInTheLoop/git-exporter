@@ -86,7 +86,11 @@ def git(settings, args, cwd=None):
     env["GIT_ASKPASS"] = askpass
     env["GIT_DEPLOY_USERNAME"] = settings.username
     env["GIT_DEPLOY_PASSWORD"] = settings.password
-    result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True)
+    # Housekeeping must finish in the foreground: a detached `git gc --auto` leaves an orphan that this
+    # container (nothing reaps stray children) never cleans up, and over days they use up the
+    # process limit ("cannot fork()"). `-c` keeps the repo tidy without that.
+    result = subprocess.run(["git", "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false", *args],
+                            cwd=cwd, env=env, capture_output=True, text=True)
     if result.returncode != 0:
         # never echo the password
         message = (result.stderr or result.stdout).replace(settings.password, "***") if settings.password else (result.stderr or result.stdout)
@@ -451,19 +455,63 @@ def run_once(settings):
     return "deployed"
 
 
+STUCK_AFTER = 5  # consecutive failed checks before a notification is posted
+STUCK_ID = "git_deployer_stuck"
+
+
+class FailureTracker:
+    """Counts consecutive failed cycles; says when to post the 'stuck' notification and when to clear it."""
+
+    def __init__(self, limit=STUCK_AFTER):
+        self.limit = limit
+        self.count = 0
+        self.notified = False
+
+    def failed(self):
+        """Record a failure. True exactly once per run of failures, when the limit is reached."""
+        self.count += 1
+        if self.count >= self.limit and not self.notified:
+            self.notified = True
+            return True
+        return False
+
+    def succeeded(self):
+        """Record a good cycle. True if a 'stuck' notification is showing and should be dismissed."""
+        was = self.notified
+        self.count = 0
+        self.notified = False
+        return was
+
+
+def dismiss(settings, notification_id):
+    try:
+        api(settings, "POST", "/services/persistent_notification/dismiss", {"notification_id": notification_id})
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+
+
 def main():
     settings = Settings()
     if not settings.repo_url:
         log("ERROR", "repository.url is not set")
         return 1
     log("INFO", f"watching branch '{settings.branch}' ({'dry run' if settings.dry_run else 'live'})")
+    tracker = FailureTracker()
     while True:
         try:
             run_once(settings)
+            if tracker.succeeded():
+                log("INFO", "checks are working again")
+                dismiss(settings, STUCK_ID)
         except Exception as exc:  # noqa: BLE001 - one bad cycle must not stop the loop
             log("ERROR", str(exc))
             if settings.poll <= 0:
                 return 1
+            if tracker.failed():
+                log("ERROR", f"{tracker.count} checks in a row failed; nothing is being deployed until this clears")
+                notify(settings, "Git Deployer: not deploying",
+                       f"The last {tracker.count} checks of the deploy branch failed, so new commits are NOT being deployed. "
+                       f"Last error: {exc}\nRestarting the add-on usually clears it.", notification_id=STUCK_ID)
         if settings.poll <= 0:
             return 0
         time.sleep(settings.poll)
